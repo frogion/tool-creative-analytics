@@ -4,8 +4,7 @@ import io
 import json
 import os
 import sys
-import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -14,23 +13,22 @@ import streamlit as st
 import streamlit.components.v1 as components
 from dotenv import load_dotenv
 
-from src.ai_analyzer import RateLimiter, analyze_single_video, group_videos_by_insight
+from src.api_errors import ErrorKind
 from src.database import (
     create_batch,
     delete_batches,
-    get_api_usage_stats,
+    get_quota_status,
     init_db,
+    key_fingerprint,
     list_analyzed_file_names,
     list_batches,
     merge_batches,
     query_videos,
-    save_video_result,
-    update_batch_errors,
     update_batch_name,
-    update_batch_report,
-    update_video_insight_group,
     update_video_organized_path,
 )
+from src.scan_job import TARGET_LABELS as SCAN_TARGET_LABELS
+from src.scan_job import ScanConfig, ScanJob, get_current_job, start_job
 from src.video_utils import organize_videos_by_group, scan_video_folder
 
 APP_DIR = (
@@ -50,11 +48,6 @@ FIELD_LABELS = {
     "text_language": "Ngôn ngữ Text",
 }
 
-SCAN_TARGET_LABELS = {
-    "voice": "Ngôn ngữ Voice",
-    "text": "Ngôn ngữ Text",
-    "insight": "Insight",
-}
 TARGET_LABEL_TO_KEY = {label: key for key, label in SCAN_TARGET_LABELS.items()}
 TARGET_TO_GROUP_FIELD = {
     "insight": "insight_group",
@@ -96,7 +89,70 @@ st.caption(
 )
 
 
-def _render_sidebar() -> tuple[str, str, str, int, float | None, int, int, int]:
+@dataclass(frozen=True)
+class AiSettings:
+    provider: str
+    api_key: str
+    model: str
+    max_frames: int
+    max_duration_seconds: float | None
+    max_workers: int
+    max_rpm: int
+    max_rpd: int
+
+    def quota(self) -> dict:
+        return get_quota_status(self.provider, self.model, key_fingerprint(self.api_key), self.max_rpd)
+
+
+def _job_running() -> bool:
+    job = get_current_job()
+    return job is not None and job.running
+
+
+def _format_reset(ts: float) -> str:
+    return datetime.fromtimestamp(ts).strftime("%H:%M ngày %d/%m")
+
+
+def _render_quota_panel(settings: AiSettings) -> None:
+    """Remaining allowance. Reruns by itself while a scan is running."""
+    q = settings.quota()
+    is_gemini = settings.provider == "Google Gemini"
+    st.markdown("**📊 Hạn mức của API Key đang dùng**")
+    if not settings.api_key:
+        st.caption("Nhập API Key để xem hạn mức.")
+        return
+
+    if q["blocked"]:
+        until = f" Mở lại lúc **{_format_reset(q['resets_at'])}**." if q["blocked_kind"] == "quota_day" and is_gemini else ""
+        st.error(f"{q['blocked_message']}{until}", icon="⛔")
+
+    if not is_gemini and q["live_ts"]:
+        c1, c2 = st.columns(2)
+        c1.metric("Lượt còn lại", "?" if q["live_requests"] is None else f"{q['live_requests']:,}")
+        c2.metric("Token còn lại", "?" if q["live_tokens"] is None else f"{q['live_tokens']:,}")
+        st.caption(
+            f"Số do OpenAI trả về lúc {datetime.fromtimestamp(q['live_ts']).strftime('%H:%M:%S %d/%m')}, "
+            "tính theo hạn mức tốc độ, không phải số tiền còn trong tài khoản."
+        )
+    elif q["remaining"] is not None:
+        st.metric("Lượt còn lại hôm nay", f"{q['remaining']:,} / {q['day_limit']:,}")
+        st.progress(min(1.0, q["remaining"] / q["day_limit"]))
+        source = "do Google báo về" if q["limit_from_server"] else "theo ô Giới hạn RPD bên dưới"
+        reset = f" Làm mới lúc {_format_reset(q['resets_at'])}." if is_gemini else ""
+        st.caption(f"Mỗi video tốn khoảng 1 lượt. Mức {q['day_limit']:,} {source}.{reset}")
+
+    st.caption(
+        f"Đã dùng hôm nay: **{q['day_requests']:,}** lượt, **{q['day_tokens']:,}** token. "
+        f"Trong 60 giây qua: {q['minute_requests']:,} lượt, {q['minute_tokens']:,} token."
+    )
+    if is_gemini:
+        st.caption(
+            "Google không cho app hỏi số còn lại, nên đây là số app tự đếm từ lúc dùng key này. "
+            "Số chính thức: [AI Studio](https://aistudio.google.com/usage)."
+        )
+
+
+def _render_sidebar() -> AiSettings:
     with st.sidebar:
         st.header("⚙️ Cấu hình AI API")
         provider = st.radio(
@@ -114,7 +170,7 @@ def _render_sidebar() -> tuple[str, str, str, int, float | None, int, int, int]:
                 type="password",
                 placeholder="AIza...",
             )
-            if st.button("💾 Lưu Gemini API Key", use_container_width=True):
+            if st.button("💾 Lưu Gemini API Key", width="stretch"):
                 _save_api_key_to_env(env_name, api_key.strip())
                 st.success("Đã lưu Gemini API Key vào máy (.env)!")
             model_choice = st.selectbox(
@@ -141,7 +197,7 @@ def _render_sidebar() -> tuple[str, str, str, int, float | None, int, int, int]:
                 type="password",
                 placeholder="sk-...",
             )
-            if st.button("💾 Lưu OpenAI API Key", use_container_width=True):
+            if st.button("💾 Lưu OpenAI API Key", width="stretch"):
                 _save_api_key_to_env(env_name, api_key.strip())
                 st.success("Đã lưu OpenAI API Key vào máy (.env)!")
             model_choice = st.selectbox(
@@ -160,7 +216,8 @@ def _render_sidebar() -> tuple[str, str, str, int, float | None, int, int, int]:
                 value=8,
             )
 
-        st.divider()
+        quota_slot = st.container(border=True)
+
         trim_long_videos = st.checkbox(
             "Cắt ngắn video dài (60–120s đầu)",
             value=True,
@@ -210,16 +267,19 @@ def _render_sidebar() -> tuple[str, str, str, int, float | None, int, int, int]:
             )
         )
 
-        st.divider()
-        stats = get_api_usage_stats(provider=provider, model=model)
-        rpm_text = f"{stats['rpm_used']} / {max_rpm}" if max_rpm > 0 else f"{stats['rpm_used']}"
-        rpd_text = f"{stats['rpd_used']} / {max_rpd}" if max_rpd > 0 else f"{stats['rpd_used']}"
-        st.caption(f"📊 **Quota & Token (`{model}`)**")
-        c_q1, c_q2 = st.columns(2)
-        c_q1.metric("RPM (60s)", rpm_text)
-        c_q2.metric("RPD (hôm nay)", rpd_text)
-        st.caption(f"Token: **{stats['tpm_used']:,}** /60s · **{stats['tokens_today']:,}** hôm nay")
-    return provider, api_key.strip(), model.strip(), max_frames, max_duration_seconds, max_workers, max_rpm, max_rpd
+        settings = AiSettings(
+            provider=provider,
+            api_key=api_key.strip(),
+            model=model.strip(),
+            max_frames=max_frames,
+            max_duration_seconds=max_duration_seconds,
+            max_workers=max_workers,
+            max_rpm=max_rpm,
+            max_rpd=max_rpd,
+        )
+        with quota_slot:
+            st.fragment(_render_quota_panel, run_every=3 if _job_running() else None)(settings)
+    return settings
 
 
 def _format_batch_label(batch: dict) -> str:
@@ -234,6 +294,36 @@ def _select_quick_preview(state_key: str, file_name: str) -> None:
     """Callback to select a video in the Quick Preview selectbox and scroll to it."""
     st.session_state[state_key] = file_name
     st.session_state[f"{state_key}_scroll_seq"] = st.session_state.get(f"{state_key}_scroll_seq", 0) + 1
+
+
+def _on_file_table_select(table_key: str, state_key: str, file_names: list[str]) -> None:
+    rows = st.session_state[table_key].selection.rows
+    if rows:
+        _select_quick_preview(state_key, file_names[rows[0]])
+
+
+def _render_file_list(title: str, file_names: list[str], preview_state_key: str | None, key: str) -> None:
+    """Collapsed list of files, built only when opened: thousands of buttons froze the page."""
+    # Không ghi số lượng vào tiêu đề: tiêu đề đổi trong lúc quét sẽ làm mục đang mở tự đóng.
+    box = st.expander(title, key=f"{key}_box", on_change="rerun")
+    if not box.open:
+        return
+    with box:
+        table = pd.DataFrame({"Tên file": file_names})
+        if not preview_state_key:
+            st.caption(f"{len(file_names)} video.")
+            st.dataframe(table, width="stretch", hide_index=True)
+            return
+        st.caption(f"{len(file_names)} video. Bấm ô đầu dòng để xem nhanh.")
+        table_key = f"{key}_table"
+        st.dataframe(
+            table,
+            width="stretch",
+            hide_index=True,
+            key=table_key,
+            selection_mode="single-row",
+            on_select=lambda: _on_file_table_select(table_key, preview_state_key, file_names),
+        )
 
 
 def _render_quick_video_preview(
@@ -363,24 +453,12 @@ def _render_batch_report(
         }
         for g in sorted_groups
     ]
-    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+    st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
 
     for g_idx, grp in enumerate(sorted_groups):
         file_names = grp.get("file_names", [])
         if file_names:
-            with st.expander(f"{grp.get('group_name', 'Nhóm')} ({len(file_names)} video)"):
-                for f_idx, fn in enumerate(file_names):
-                    if preview_state_key:
-                        c_fn, c_btn = st.columns([5, 1])
-                        c_fn.write(f"- {fn}")
-                        c_btn.button(
-                            "👁️ Xem",
-                            key=f"{key_prefix}_g{g_idx}_f{f_idx}",
-                            on_click=_select_quick_preview,
-                            args=(preview_state_key, fn),
-                        )
-                    else:
-                        st.write(f"- {fn}")
+            _render_file_list(grp.get("group_name", "Nhóm"), file_names, preview_state_key, f"{key_prefix}_g{g_idx}")
 
 
 def _render_language_breakdown(
@@ -417,22 +495,8 @@ def _render_language_breakdown(
         st.markdown(title)
         df_lang, grp_lang = _build_lang_summary(field, label_col)
         st.dataframe(df_lang, width="stretch", hide_index=True)
-        for l_idx, (lang, files) in enumerate(
-            sorted(grp_lang.items(), key=lambda kv: len(kv[1]), reverse=True)
-        ):
-            with st.expander(f"{lang} ({len(files)} video)"):
-                for f_idx, fn in enumerate(files):
-                    if preview_state_key:
-                        c_fn, c_btn = st.columns([5, 1])
-                        c_fn.write(f"- {fn}")
-                        c_btn.button(
-                            "👁️ Xem",
-                            key=f"{key_prefix}_{field}_l{l_idx}_f{f_idx}",
-                            on_click=_select_quick_preview,
-                            args=(preview_state_key, fn),
-                        )
-                    else:
-                        st.write(f"- {fn}")
+        for lang, files in sorted(grp_lang.items(), key=lambda kv: len(kv[1]), reverse=True):
+            _render_file_list(lang, files, preview_state_key, f"{key_prefix}_{field}_{lang}")
 
     if has_voice and has_text:
         col_v, col_t = st.columns(2)
@@ -474,133 +538,145 @@ def _render_scan_mode_selector() -> list[str]:
     return ["voice", "text", "insight"]
 
 
-def _finalize_batch_after_scan(
-    batch_id: int,
-    analyzed_records: list[dict],
-    total: int,
-    provider: str,
-    api_key: str,
-    model: str,
-    has_insight: bool,
-    scan_targets: list[str],
-    resolved_output_folder: str,
-    org_mode: str,
-    group_fields: list[str],
-    rate_limiter: RateLimiter | None = None,
-    errors: list[str] | None = None,
-    stopped_early: bool = False,
-) -> None:
-    """Run Step 2 (AI grouping + folder organization + DB report update) for completed records."""
-    errs = list(errors or [])
-    report_dict: dict | None = None
-    overall_summary = ""
-    group_count = 0
+_HALT_ADVICE = {
+    ErrorKind.CREDIT: "Nạp thêm tiền hoặc nâng trần chi tiêu, rồi bấm **Quét tiếp**.",
+    ErrorKind.AUTH: "Dán API Key còn hiệu lực vào thanh bên trái, rồi bấm **Quét tiếp**.",
+    ErrorKind.MODEL: "Chọn model khác ở thanh bên trái, rồi bấm **Quét tiếp**.",
+    ErrorKind.SETUP: "Cài ffmpeg, mở lại app rồi quét lại thư mục (video đã quét sẽ được bỏ qua).",
+    ErrorKind.NETWORK: "Kiểm tra mạng, rồi bấm **Quét tiếp**.",
+    ErrorKind.RATE_LIMIT: "Giảm **Giới hạn RPM** hoặc số luồng ở thanh bên trái, đợi vài phút rồi bấm **Quét tiếp**.",
+}
+_PHASE_TITLES = {
+    "scanning": "Đang quét từng video",
+    "grouping": "AI đang chia nhóm insight",
+    "organizing": "Đang chia video vào thư mục",
+}
 
-    if has_insight:
-        with st.spinner("🧠 AI đang gom các video thành các nhóm Insight tổng quan bằng tiếng Việt..."):
-            report, group_err = group_videos_by_insight(
-                records=analyzed_records,
-                provider=provider,
-                api_key=api_key,
-                model=model,
-                rate_limiter=rate_limiter,
+
+def _format_eta(seconds: float) -> str:
+    minutes = round(seconds / 60)
+    return "dưới 1 phút" if minutes < 1 else f"khoảng {minutes} phút"
+
+
+@st.fragment(run_every=1.5)
+def _render_running_job() -> None:
+    """Live progress of the background scan; the rest of the page stays usable."""
+    job = get_current_job()
+    if job is None or not job.running:
+        st.rerun()
+    snap = job.snapshot()
+    with st.container(border=True):
+        if snap["stopping"]:
+            title = "Đang dừng, chờ nốt các video đang gọi AI (tối đa 20 giây)"
+        else:
+            title = _PHASE_TITLES.get(snap["phase"], "Đang chạy")
+        c_title, c_stop = st.columns([4, 1], vertical_alignment="center")
+        c_title.markdown(f"**⏳ {title}...** Có thể chuyển tab hoặc tải lại trang, việc quét vẫn chạy.")
+        if snap["phase"] in ("scanning", "grouping"):
+            stop_label = "⏹️ Dừng & chia nhóm" if snap["phase"] == "scanning" else "⏹️ Bỏ qua chia nhóm"
+            c_stop.button(
+                stop_label, key="stop_job_btn", on_click=job.stop, disabled=snap["stopping"], width="stretch"
             )
-        if group_err:
-            st.warning(f"⚠️ Không thể tự động chia nhóm bằng AI (đã gom tạm vào 1 nhóm). Lỗi: {group_err}")
-        report_dict = report.model_dump()
-        overall_summary = report.overall_summary
-        group_count = len(report.groups)
 
-        file_to_group: dict[str, str] = {}
-        for grp in report.groups:
-            for fn in grp.file_names:
-                file_to_group[fn] = grp.group_name
+        if not job.config.regroup_only:
+            eta = ""
+            if snap["phase"] == "scanning" and snap["eta_seconds"] is not None and not snap["stopping"]:
+                eta = f", còn {_format_eta(snap['eta_seconds'])}"
+            failed = f", {snap['failed']} lỗi" if snap["failed"] else ""
+            st.progress(
+                min(1.0, snap["done"] / max(1, snap["total"])),
+                text=f"Đã xong {snap['done']}/{snap['total']} video{failed}{eta}",
+            )
+        for name, text, seconds in snap["active"]:
+            st.caption(f"`{name}`: {text} ({seconds:.0f}s)")
+        if snap["recent"]:
+            with st.expander("Vừa xử lý xong", expanded=True):
+                for line in snap["recent"]:
+                    st.write(line)
 
-        for rec in analyzed_records:
-            gname = file_to_group.get(rec["file_name"], "Nhóm khác")
-            rec["insight_group"] = gname
-            if rec.get("id"):
-                update_video_insight_group(rec["id"], gname)
-    else:
-        target_names = ", ".join(SCAN_TARGET_LABELS[t] for t in scan_targets)
-        overall_summary = f"Đã quét {target_names} cho {len(analyzed_records)} video."
 
-    org_summary: dict[str, list[str]] = {}
-    org_stats: dict = {}
-    if resolved_output_folder:
-        org_summary = organize_videos_by_group(
-            records=analyzed_records,
-            output_base_dir=resolved_output_folder,
-            mode=org_mode,
-            group_fields=group_fields,
-            stats_out=org_stats,
+def _render_finished_job(job: ScanJob, settings: AiSettings) -> None:
+    """Outcome of the last job, with a way to continue if it was cut short."""
+    if st.session_state.get("_shown_job") is not job:
+        st.session_state["_shown_job"] = job
+        if not job.config.regroup_only:
+            st.session_state["last_records"] = job.records
+            st.session_state["last_batch_report"] = job.report
+            st.session_state["last_org_summary"] = job.org_summary
+
+    done = f"{len(job.records)}/{job.total}"
+    if job.halt is not None:
+        remaining = len(job.remaining_paths)
+        advice = _HALT_ADVICE.get(job.halt.kind, "")
+        if job.halt.kind is ErrorKind.QUOTA_DAY:
+            advice = "Đợi tới khi hạn mức được làm mới hoặc đổi model/gói ở thanh bên trái, rồi bấm **Quét tiếp**."
+        st.error(
+            f"**Đã dừng: {job.halt.message}** Đã lưu {done} video, còn {remaining} video chưa quét. {advice}",
+            icon="⛔",
         )
-        for rec in analyzed_records:
-            if rec.get("id") and rec.get("organized_path"):
-                update_video_organized_path(
-                    video_id=rec["id"],
-                    organized_path=rec["organized_path"],
-                    source_path=rec["source_path"],
-                )
-        if org_stats.get("missing_files"):
-            st.warning(
-                f"⚠️ Không tìm thấy {len(org_stats['missing_files'])} file nguồn khi chia thư mục "
-                f"(có thể file đã bị di chuyển hoặc đổi tên thư mục)."
-            )
-        if org_stats.get("errors"):
-            errs.extend([f"❌ Lỗi chia thư mục `{e}`" for e in org_stats["errors"]])
+        if job.halt.detail:
+            with st.expander("Chi tiết lỗi từ nhà cung cấp"):
+                st.code(job.halt.detail, language=None, wrap_lines=True)
+        if job.can_resume and st.button(
+            f"▶️ Quét tiếp {remaining} video còn lại",
+            type="primary",
+            key="resume_job_btn",
+            disabled=not settings.api_key or not settings.model,
+        ):
+            _launch(job.resume(_with_ai_settings(job.config, settings)))
+    elif not job.records:
+        st.warning("Không có video nào được phân tích thành công.")
+    elif job.config.regroup_only:
+        if job.report:
+            st.success(f"Đã chia lại đợt #{job.batch_id} thành {len(job.report['groups'])} nhóm.")
+    else:
+        prefix = "Đã dừng theo yêu cầu." if job.stopped_by_user else "Hoàn tất!"
+        groups = f", chia thành {len(job.report['groups'])} nhóm" if job.report else ""
+        st.success(f"{prefix} Đã quét {done} video{groups}.")
 
-    update_batch_report(
-        batch_id=batch_id,
-        overall_summary=overall_summary,
-        group_report=report_dict or {},
-        output_folder=resolved_output_folder,
-        errors=errs,
+    for notice in job.notices:
+        st.warning(notice)
+    if job.errors:
+        with st.expander(f"Có {len(job.errors)} video bị lỗi"):
+            for name, msg in job.errors.items():
+                st.write(f"❌ `{name}`: {msg}")
+
+
+def _with_ai_settings(config: ScanConfig, settings: AiSettings) -> ScanConfig:
+    return replace(
+        config,
+        provider=settings.provider,
+        api_key=settings.api_key,
+        model=settings.model,
+        max_frames=settings.max_frames,
+        max_duration_seconds=settings.max_duration_seconds,
+        max_workers=settings.max_workers,
+        max_rpm=settings.max_rpm,
     )
 
-    st.session_state["last_batch_report"] = report_dict
-    st.session_state["last_org_summary"] = org_summary
-    st.session_state["last_records"] = analyzed_records
 
-    prefix = "⏹️ Đã dừng! " if stopped_early else "Hoàn tất! "
-    if has_insight:
-        st.success(f"{prefix}Đã phân tích {len(analyzed_records)}/{total} video và chia thành {group_count} nhóm.")
-    else:
-        st.success(f"{prefix}Đã quét {len(analyzed_records)}/{total} video.")
+def _launch(job: ScanJob) -> None:
+    """Start a background job and redraw the page around it."""
+    if start_job(job):
+        for key in ("last_records", "last_batch_report", "last_org_summary"):
+            st.session_state.pop(key, None)
+        st.rerun()
+    st.error("Đang có một đợt khác chạy, hãy chờ xong hoặc bấm dừng.")
 
 
-def _render_analyzer_tab(
-    provider: str,
-    api_key: str,
-    model: str,
-    max_frames: int,
-    max_duration_seconds: float | None = 90.0,
-    max_workers: int = 4,
-    max_rpm: int = 0,
-) -> None:
-    if st.session_state.pop("stop_and_finalize_btn", False):
-        active_info = st.session_state.pop("active_batch_info", None)
-        if active_info:
-            scanned_records = list(reversed(query_videos(batch_id=active_info["batch_id"])))
-            if scanned_records:
-                _finalize_batch_after_scan(
-                    batch_id=active_info["batch_id"],
-                    analyzed_records=scanned_records,
-                    total=active_info["total"],
-                    provider=active_info["provider"],
-                    api_key=api_key,
-                    model=active_info["model"],
-                    has_insight=active_info["has_insight"],
-                    scan_targets=active_info["scan_targets"],
-                    resolved_output_folder=active_info["resolved_output_folder"],
-                    org_mode=active_info["org_mode"],
-                    group_fields=active_info["group_fields"],
-                    rate_limiter=RateLimiter(active_info.get("max_rpm", 0)),
-                    stopped_early=True,
-                )
-            else:
-                st.warning("⏹️ Đã dừng quét. Chưa có video nào hoàn tất phân tích ở đợt này.")
+def _regroup_job(batch_id: int, settings: AiSettings) -> ScanJob:
+    config = ScanConfig(
+        provider=settings.provider,
+        api_key=settings.api_key,
+        model=settings.model,
+        scan_targets=["insight"],
+        max_rpm=settings.max_rpm,
+        regroup_only=True,
+    )
+    return ScanJob(config, batch_id, [], records=query_videos(batch_id=batch_id))
 
+
+def _render_analyzer_tab(settings: AiSettings) -> None:
     scan_targets = _render_scan_mode_selector()
     has_insight = "insight" in scan_targets
 
@@ -725,22 +801,31 @@ def _render_analyzer_tab(
         key="batch_name_input",
     )
 
+    planned = len(video_paths) or len(uploaded_files or [])
+    remaining_quota = settings.quota()["remaining"] if settings.api_key else None
+    if planned and remaining_quota is not None and planned > remaining_quota and not _job_running():
+        st.warning(
+            f"Cần khoảng **{planned}** lượt gọi AI nhưng key này ước còn **{remaining_quota}** lượt hôm nay. "
+            "App sẽ quét tới khi hết lượt rồi tự dừng, giữ nguyên kết quả để quét tiếp sau."
+        )
+
     btn_label = "🚀 Bắt đầu phân tích & phân nhóm" if has_insight else "🚀 Bắt đầu quét video"
     start_btn = st.button(
         btn_label,
         type="primary",
         width="stretch",
-        disabled=not scan_targets,
+        disabled=not scan_targets or _job_running(),
+        help="Đang có một đợt chạy." if _job_running() else None,
     )
 
     if start_btn:
         if not scan_targets:
             st.error("Vui lòng chọn ít nhất 1 mục cần quét.")
             return
-        if not api_key:
+        if not settings.api_key:
             st.error("Vui lòng nhập API Key ở thanh bên trái trước khi chạy.")
             return
-        if not model:
+        if not settings.model:
             st.error("Vui lòng chọn hoặc nhập tên Model.")
             return
 
@@ -763,139 +848,27 @@ def _render_analyzer_tab(
             st.error("Chưa có video nào để phân tích.")
             return
 
-        batch_id = create_batch(
-            provider=provider,
-            model=model,
-            source_folder=source_folder_str,
-            output_folder=output_folder if auto_organize else "",
-            batch_name=batch_name,
-        )
-
         resolved_output_folder = (output_folder.strip() or default_out) if auto_organize else ""
-        st.session_state["active_batch_info"] = {
-            "batch_id": batch_id,
-            "provider": provider,
-            "model": model,
-            "has_insight": has_insight,
-            "scan_targets": scan_targets,
-            "resolved_output_folder": resolved_output_folder,
-            "org_mode": org_mode,
-            "group_fields": group_fields,
-            "max_rpm": max_rpm,
-            "total": len(video_paths),
-        }
-
-        st.button(
-            "⏹️ Dừng & Phân loại các video đã quét",
-            key="stop_and_finalize_btn",
-            type="secondary",
-        )
-
-        progress = st.progress(0.0, text="Đang chuẩn bị...")
-        step1_title = "Bước 1/2: Đang phân tích từng video..." if has_insight else "Đang quét từng video..."
-        status_box = st.status(step1_title, expanded=True)
-        analyzed_records: list[dict] = []
-        errors: list[str] = []
-
-        total = len(video_paths)
-        worker_count = max(1, min(max_workers, total))
-        rate_limiter = RateLimiter(max_rpm)
-        rpm_note = f", giới hạn {max_rpm} RPM" if max_rpm > 0 else ""
-        status_box.write(f"⚡ Đang xử lý {total} video ({worker_count} luồng song song{rpm_note})...")
-
-        ordered_records: list[tuple[int, dict]] = []
-        completed_count = 0
-        stop_event = threading.Event()
-        executor = ThreadPoolExecutor(max_workers=worker_count)
-        try:
-            future_to_item = {
-                executor.submit(
-                    analyze_single_video,
-                    video_path=vp,
-                    provider=provider,
-                    api_key=api_key,
-                    model=model,
-                    max_frames=max_frames,
-                    max_duration_seconds=max_duration_seconds,
-                    scan_targets=scan_targets,
-                    rate_limiter=rate_limiter,
-                    stop_event=stop_event,
-                ): (idx, vp)
-                for idx, vp in enumerate(video_paths)
-            }
-            for future in as_completed(future_to_item):
-                idx, vp = future_to_item[future]
-                completed_count += 1
-                progress.progress(
-                    completed_count / total,
-                    text=f"Đã xong {completed_count}/{total}: {vp.name}",
-                )
-                try:
-                    res = future.result()
-                    rec = res.model_dump()
-                    rec["file_name"] = vp.name
-                    rec["source_path"] = str(vp)
-                    rec["organized_path"] = ""
-                    rec["insight_group"] = ""
-                    rec["provider"] = provider
-                    rec["model"] = model
-                    rec["id"] = save_video_result(batch_id, rec)
-                    ordered_records.append((idx, rec))
-
-                    summary_parts = [f"`{vp.name}`"]
-                    if "voice" in scan_targets:
-                        summary_parts.append(f"Voice: **{rec['voice_language']}**")
-                    if "text" in scan_targets:
-                        summary_parts.append(f"Text: **{rec['text_language']}**")
-                    if "insight" in scan_targets:
-                        summary_parts.append(rec["insight_summary"])
-                    status_box.write("✅ " + " | ".join(summary_parts))
-                except Exception as exc:
-                    err_msg = f"❌ `{vp.name}` lỗi: {exc}"
-                    errors.append(err_msg)
-                    status_box.write(err_msg)
-        finally:
-            stop_event.set()
-            executor.shutdown(wait=False, cancel_futures=True)
-
-        st.session_state.pop("active_batch_info", None)
-        ordered_records.sort(key=lambda pair: pair[0])
-        analyzed_records = [rec for _, rec in ordered_records]
-
-        if analyzed_records:
-            if has_insight:
-                progress.progress(0.95, text="Bước 2/2: AI đang tự chia nhóm theo insight thực tế...")
-            _finalize_batch_after_scan(
-                batch_id=batch_id,
-                analyzed_records=analyzed_records,
-                total=total,
-                provider=provider,
-                api_key=api_key,
-                model=model,
-                has_insight=has_insight,
+        config = _with_ai_settings(
+            ScanConfig(
+                provider="",
+                api_key="",
+                model="",
                 scan_targets=scan_targets,
-                resolved_output_folder=resolved_output_folder,
+                output_folder=resolved_output_folder,
                 org_mode=org_mode,
                 group_fields=group_fields,
-                rate_limiter=rate_limiter,
-                errors=errors,
-                stopped_early=False,
-            )
-            progress.progress(1.0, text="Hoàn tất!")
-            status_box.update(
-                label=f"Hoàn tất! Đã xử lý {len(analyzed_records)}/{total} video.",
-                state="complete",
-                expanded=False,
-            )
-        else:
-            update_batch_errors(batch_id, errors)
-            progress.progress(1.0, text="Kết thúc.")
-            status_box.update(label="Không có video nào phân tích thành công.", state="error")
-
-        if errors:
-            with st.expander(f"Có {len(errors)} video bị lỗi", expanded=False):
-                for e in errors:
-                    st.write(e)
+            ),
+            settings,
+        )
+        batch_id = create_batch(
+            provider=settings.provider,
+            model=settings.model,
+            source_folder=source_folder_str,
+            output_folder=resolved_output_folder,
+            batch_name=batch_name,
+        )
+        _launch(ScanJob(config, batch_id, video_paths))
 
     if st.session_state.get("last_batch_report"):
         st.divider()
@@ -953,7 +926,15 @@ def _handle_delete_batches(batch_ids: list[int]) -> None:
         st.rerun()
 
 
-def _render_library_tab(provider: str, api_key: str, model: str) -> None:
+def _to_excel(df: pd.DataFrame) -> bytes:
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        df.to_excel(writer, index=False, sheet_name="Insights")
+    return buf.getvalue()
+
+
+@st.fragment
+def _render_library_tab(settings: AiSettings) -> None:
     st.subheader("📚 Thư viện Video đã phân tích & Bộ lọc")
     if st.session_state.pop("reset_delete_widgets", False):
         st.session_state.pop("library_selected_batch", None)
@@ -971,6 +952,7 @@ def _render_library_tab(provider: str, api_key: str, model: str) -> None:
         st.success(merge_notice, icon=":material/check_circle:")
 
     batches = list_batches()
+    busy = _job_running()  # không sửa/xoá đợt trong lúc đang quét
 
     col_f1, col_f2, col_f3, col_f4, col_f5 = st.columns(5)
     with col_f1:
@@ -1002,37 +984,13 @@ def _render_library_tab(provider: str, api_key: str, model: str) -> None:
         batch_obj = next((b for b in batches if b["id"] == selected_batch_id), None)
         col_r1, col_r2 = st.columns([3, 1])
         with col_r2:
-            if st.button("🔄 Phân nhóm lại đợt này bằng AI", use_container_width=True):
-                if not api_key:
+            if st.button("🔄 Phân nhóm lại đợt này bằng AI", width="stretch", disabled=busy):
+                if not settings.api_key:
                     st.error("Vui lòng nhập API Key ở thanh bên trái.")
                 elif not all_videos:
                     st.warning("Đợt này chưa có video nào.")
                 else:
-                    with st.spinner("AI đang đọc insight và chia lại nhóm..."):
-                        new_report, group_err = group_videos_by_insight(
-                            records=all_videos,
-                            provider=provider,
-                            api_key=api_key,
-                            model=model,
-                        )
-                        if group_err:
-                            st.error(f"Lỗi khi phân nhóm bằng AI: {group_err}")
-                        else:
-                            file_to_group = {
-                                fn: grp.group_name
-                                for grp in new_report.groups
-                                for fn in grp.file_names
-                            }
-                            for rec in all_videos:
-                                gname = file_to_group.get(rec["file_name"], "Nhóm khác")
-                                update_video_insight_group(rec["id"], gname)
-                            update_batch_report(
-                                batch_id=selected_batch_id,
-                                overall_summary=new_report.overall_summary,
-                                group_report=new_report.model_dump(),
-                            )
-                            st.success(f"Đã chia lại thành {len(new_report.groups)} nhóm!")
-                            st.rerun()
+                    _launch(_regroup_job(selected_batch_id, settings))
             with st.popover("Xoá đợt này", icon=":material/delete:", width="stretch"):
                 st.warning(
                     f"Xoá **Đợt #{selected_batch_id}** và toàn bộ kết quả video của đợt này khỏi lịch sử? "
@@ -1043,6 +1001,7 @@ def _render_library_tab(provider: str, api_key: str, model: str) -> None:
                     type="primary",
                     icon=":material/delete_forever:",
                     key=f"confirm_delete_batch_{selected_batch_id}",
+                    disabled=busy,
                     width="stretch",
                 ):
                     _handle_delete_batches([selected_batch_id])
@@ -1058,7 +1017,7 @@ def _render_library_tab(provider: str, api_key: str, model: str) -> None:
                         label_visibility="collapsed",
                     )
                 with c_rn2:
-                    if st.button("✏️ Lưu tên đợt", key=f"save_batch_name_{selected_batch_id}", use_container_width=True):
+                    if st.button("✏️ Lưu tên đợt", key=f"save_batch_name_{selected_batch_id}", width="stretch"):
                         update_batch_name(selected_batch_id, new_bname)
                         st.session_state.pop("library_selected_batch", None)
                         st.rerun()
@@ -1101,44 +1060,20 @@ def _render_library_tab(provider: str, api_key: str, model: str) -> None:
             if st.button(
                 f"🔗 Gộp {len(merge_ids)} đợt đã chọn" if len(merge_ids) >= 2 else "🔗 Gộp các đợt đã chọn",
                 type="primary",
-                disabled=len(merge_ids) < 2,
+                disabled=len(merge_ids) < 2 or busy,
                 key="merge_batches_btn",
             ):
-                if auto_regroup_merge and not api_key:
+                if auto_regroup_merge and not settings.api_key:
                     st.error("Vui lòng nhập API Key ở thanh bên trái để AI phân nhóm lại, hoặc bỏ tích tùy chọn phân nhóm tự động.")
                 else:
                     target_id, kept_cnt, dup_cnt = merge_batches(merge_ids, merged_name)
                     extra_msg = f" (đã loại {dup_cnt} video trùng tên)" if dup_cnt else ""
-                    if auto_regroup_merge and api_key:
-                        merged_videos = query_videos(batch_id=target_id)
-                        if merged_videos:
-                            with st.spinner("AI đang phân nhóm lại Insight cho đợt vừa gộp..."):
-                                new_report, group_err = group_videos_by_insight(
-                                    records=merged_videos,
-                                    provider=provider,
-                                    api_key=api_key,
-                                    model=model,
-                                )
-                                if group_err:
-                                    st.warning(f"Đã gộp thành Đợt #{target_id}, nhưng lỗi khi AI phân nhóm lại: {group_err}")
-                                else:
-                                    file_to_group = {
-                                        fn: grp.group_name
-                                        for grp in new_report.groups
-                                        for fn in grp.file_names
-                                    }
-                                    for rec in merged_videos:
-                                        gname = file_to_group.get(rec["file_name"], "Nhóm khác")
-                                        update_video_insight_group(rec["id"], gname)
-                                    update_batch_report(
-                                        batch_id=target_id,
-                                        overall_summary=new_report.overall_summary,
-                                        group_report=new_report.model_dump(),
-                                    )
                     st.session_state["merge_batch_notice"] = (
                         f"Đã gộp {len(merge_ids)} đợt thành **Đợt #{target_id}** với **{kept_cnt}** video{extra_msg}."
                     )
                     st.session_state["reset_merge_widgets"] = True
+                    if auto_regroup_merge:
+                        _launch(_regroup_job(target_id, settings))
                     st.rerun()
 
     if batches:
@@ -1170,7 +1105,7 @@ def _render_library_tab(provider: str, api_key: str, model: str) -> None:
                 f"Xoá {len(target_ids)} đợt đã chọn" if target_ids else "Xoá các đợt đã chọn",
                 type="primary",
                 icon=":material/delete:",
-                disabled=not (target_ids and confirmed),
+                disabled=not (target_ids and confirmed) or busy,
                 key="bulk_delete_batches_btn",
             ):
                 _handle_delete_batches(target_ids)
@@ -1221,16 +1156,15 @@ def _render_library_tab(provider: str, api_key: str, model: str) -> None:
             data=csv_bytes,
             file_name="video_ads_insights.csv",
             mime="text/csv",
+            on_click="ignore",
         )
     with col_e2:
-        excel_buf = io.BytesIO()
-        with pd.ExcelWriter(excel_buf, engine="openpyxl") as writer:
-            export_df.to_excel(writer, index=False, sheet_name="Insights")
         st.download_button(
             "⬇️ Tải Excel (.xlsx)",
-            data=excel_buf.getvalue(),
+            data=lambda: _to_excel(export_df),  # chỉ tạo file khi bấm tải
             file_name="video_ads_insights.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            on_click="ignore",
         )
 
     with st.expander("📁 Chia lại thư mục cho danh sách đang lọc"):
@@ -1273,9 +1207,9 @@ def _render_library_tab(provider: str, api_key: str, model: str) -> None:
 
         col_btn_copy, col_btn_move = st.columns(2)
         with col_btn_copy:
-            do_copy = st.button("📋 Copy các video đang lọc vào thư mục trên", use_container_width=True)
+            do_copy = st.button("📋 Copy các video đang lọc vào thư mục trên", width="stretch")
         with col_btn_move:
-            do_move = st.button("📦 Di chuyển (Move) các video đang lọc vào thư mục trên", use_container_width=True)
+            do_move = st.button("📦 Di chuyển (Move) các video đang lọc vào thư mục trên", width="stretch")
 
         if do_copy or do_move:
             reorg_mode = "move" if do_move else "copy"
@@ -1320,12 +1254,18 @@ def _render_library_tab(provider: str, api_key: str, model: str) -> None:
 
 
 def main() -> None:
-    provider, api_key, model, max_frames, max_duration_seconds, max_workers, max_rpm, _max_rpd = _render_sidebar()
+    settings = _render_sidebar()
+    job = get_current_job()
+    if job is not None:
+        if job.running:
+            _render_running_job()
+        else:
+            _render_finished_job(job, settings)
     tab_analyze, tab_library = st.tabs(["🚀 Phân tích & Chia thư mục", "📚 Thư viện & Lọc Insight"])
     with tab_analyze:
-        _render_analyzer_tab(provider, api_key, model, max_frames, max_duration_seconds, max_workers, max_rpm)
+        _render_analyzer_tab(settings)
     with tab_library:
-        _render_library_tab(provider, api_key, model)
+        _render_library_tab(settings)
 
 
 if __name__ == "__main__":

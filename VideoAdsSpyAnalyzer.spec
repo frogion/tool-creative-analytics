@@ -13,8 +13,10 @@ binaries = []
 hiddenimports = [
     "src",
     "src.ai_analyzer",
+    "src.api_errors",
     "src.database",
     "src.models",
+    "src.scan_job",
     "src.video_utils",
     "openpyxl",
     "pandas",
@@ -24,7 +26,7 @@ hiddenimports = [
     "openai",
 ]
 
-for pkg in ("streamlit", "altair", "pydeck"):
+for pkg in ("streamlit", "altair", "pydeck", "tzdata"):
     pkg_datas, pkg_bins, pkg_hidden = collect_all(pkg)
     datas += pkg_datas
     binaries += pkg_bins

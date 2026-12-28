@@ -3,40 +3,215 @@ from __future__ import annotations
 import base64
 import json
 import random
-import re
+import sqlite3
 import tempfile
 import threading
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable, TypeVar
 
 from pydantic import BaseModel, create_model
 
-from src.database import log_api_usage
+from src.api_errors import ApiCallError, ErrorKind, classify_error
+from src.database import key_fingerprint, log_api_usage, save_live_remaining
 from src.models import BatchInsightReport, DynamicInsightGroup, VideoAnalysis
 from src.video_utils import extract_audio_and_frames, trim_video_if_needed
 
 
-def _record_gemini_usage(model: str, response=None) -> None:
-    try:
-        usage = getattr(response, "usage_metadata", None) if response is not None else None
-        prompt_t = int(getattr(usage, "prompt_token_count", 0) or 0)
-        output_t = int(getattr(usage, "candidates_token_count", 0) or 0)
-        total_t = int(getattr(usage, "total_token_count", 0) or (prompt_t + output_t))
-        log_api_usage("Google Gemini", model, prompt_t, output_t, total_t)
-    except Exception:
-        pass
+# Không lệnh gọi nào được treo vô hạn: quá các mốc này coi như lỗi mạng và thử lại.
+_API_TIMEOUT_SECONDS = 180
+_GROUPING_TIMEOUT_SECONDS = 300
+_FILE_PROCESSING_TIMEOUT_SECONDS = 180
+
+T = TypeVar("T")
 
 
-def _record_openai_usage(model: str, resp=None) -> None:
+class RateLimiter:
+    """Thread-safe request pacing. Every waiting thread honours backoffs and stop requests at once."""
+
+    def __init__(self, max_rpm: int | None = None) -> None:
+        self.max_rpm = int(max_rpm) if max_rpm and max_rpm > 0 else 0
+        self._interval = (60.5 / self.max_rpm) if self.max_rpm > 0 else 0.0
+        self._lock = threading.Lock()
+        self._next_time = 0.0
+
+    def acquire(self, stop_event: threading.Event | None = None) -> None:
+        """Block until the next request slot is available (aborting early if stopped)."""
+        while True:
+            if stop_event and stop_event.is_set():
+                raise InterruptedError("Đã dừng theo yêu cầu.")
+            with self._lock:
+                now = time.monotonic()
+                wait = self._next_time - now
+                if wait <= 0:
+                    self._next_time = now + self._interval
+                    return
+            _sleep(min(wait, 1.0), stop_event)
+
+    def backoff(self, delay_seconds: float) -> None:
+        """Hold back every thread after a 429, including the ones already waiting for a slot."""
+        with self._lock:
+            self._next_time = max(self._next_time, time.monotonic() + max(0.0, delay_seconds))
+
+
+def _sleep(seconds: float, stop_event: threading.Event | None) -> None:
+    if stop_event is None:
+        time.sleep(seconds)
+    elif stop_event.wait(seconds):
+        raise InterruptedError("Đã dừng theo yêu cầu.")
+
+
+@dataclass
+class ApiContext:
+    """Everything one worker needs to talk to the provider."""
+
+    provider: str
+    api_key: str
+    model: str
+    rate_limiter: RateLimiter = field(default_factory=RateLimiter)
+    stop_event: threading.Event | None = None
+    on_status: Callable[[str], None] | None = None
+
+    def status(self, text: str) -> None:
+        if self.on_status:
+            self.on_status(text)
+
+    @property
+    def key_id(self) -> str:
+        return key_fingerprint(self.api_key)
+
+
+_MAX_RETRIES = {ErrorKind.RATE_LIMIT: 5, ErrorKind.NETWORK: 2, ErrorKind.BAD_RESPONSE: 1}
+
+
+def _call_api(ctx: ApiContext, fn: Callable[[], T], label: str, paced: bool = True) -> T:
+    """
+    Run one API request, retrying only failures that waiting can fix.
+    Raises ApiCallError with a classified failure as soon as retrying is pointless.
+    """
+    attempts: dict[ErrorKind, int] = {}
+    while True:
+        if ctx.stop_event and ctx.stop_event.is_set():
+            raise InterruptedError("Đã dừng theo yêu cầu.")
+        if paced:
+            ctx.status("Chờ tới lượt gọi AI")
+            ctx.rate_limiter.acquire(ctx.stop_event)
+        ctx.status(label)
+        try:
+            return fn()
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            failure = classify_error(exc)
+            attempts[failure.kind] = attempts.get(failure.kind, 0) + 1
+            attempt = attempts[failure.kind]
+            if attempt > _MAX_RETRIES.get(failure.kind, 0):
+                raise ApiCallError(failure) from exc
+            if failure.kind is ErrorKind.RATE_LIMIT:
+                wait = failure.retry_after if failure.retry_after is not None else 20.0 * attempt
+                wait = min(90.0, max(2.0, wait)) + random.uniform(0.5, 2.0)
+                ctx.status(f"Bị giới hạn tốc độ, chờ {wait:.0f}s")
+                ctx.rate_limiter.backoff(wait)
+            else:
+                wait = 4.0 * attempt
+                ctx.status(f"Lỗi mạng, thử lại sau {wait:.0f}s")
+            _sleep(wait, ctx.stop_event)
+
+
+def _record_gemini_usage(ctx: ApiContext, response: object) -> None:
+    usage = getattr(response, "usage_metadata", None)
+    prompt_t = int(getattr(usage, "prompt_token_count", 0) or 0)
+    output_t = int(getattr(usage, "candidates_token_count", 0) or 0)
+    total_t = int(getattr(usage, "total_token_count", 0) or (prompt_t + output_t))
+    _log_usage(ctx, prompt_t, output_t, total_t)
+
+
+def _record_openai_usage(ctx: ApiContext, resp: object) -> None:
+    usage = getattr(resp, "usage", None)
+    prompt_t = int(getattr(usage, "prompt_tokens", 0) or 0)
+    output_t = int(getattr(usage, "completion_tokens", 0) or 0)
+    total_t = int(getattr(usage, "total_tokens", 0) or (prompt_t + output_t))
+    _log_usage(ctx, prompt_t, output_t, total_t)
+
+
+def _log_usage(ctx: ApiContext, prompt_t: int, output_t: int, total_t: int) -> None:
     try:
-        usage = getattr(resp, "usage", None) if resp is not None else None
-        prompt_t = int(getattr(usage, "prompt_tokens", 0) or 0)
-        output_t = int(getattr(usage, "completion_tokens", 0) or 0)
-        total_t = int(getattr(usage, "total_tokens", 0) or (prompt_t + output_t))
-        log_api_usage("OpenAI", model, prompt_t, output_t, total_t)
-    except Exception:
-        pass
+        log_api_usage(ctx.provider, ctx.model, prompt_t, output_t, total_t, key_id=ctx.key_id)
+    except sqlite3.Error:
+        pass  # Không ghi được thống kê thì không được làm hỏng kết quả phân tích.
+
+
+def _openai_client(ctx: ApiContext, timeout: float = _API_TIMEOUT_SECONDS):
+    from openai import DefaultHttpxClient, OpenAI
+
+    def capture_remaining(response) -> None:
+        """OpenAI reports the real remaining allowance in headers of every chat response."""
+        if not response.request.url.path.endswith("/chat/completions"):
+            return
+        values = []
+        for name in ("x-ratelimit-remaining-requests", "x-ratelimit-remaining-tokens"):
+            raw = response.headers.get(name, "")
+            values.append(int(raw) if raw.isdigit() else None)
+        if values != [None, None]:
+            try:
+                save_live_remaining(ctx.provider, ctx.model, ctx.key_id, *values)
+            except sqlite3.Error:
+                pass
+
+    # max_retries=0: chỉ một chỗ được quyền thử lại, là _call_api.
+    return OpenAI(
+        api_key=ctx.api_key,
+        timeout=timeout,
+        max_retries=0,
+        http_client=DefaultHttpxClient(event_hooks={"response": [capture_remaining]}),
+    )
+
+
+def _gemini_client(ctx: ApiContext, timeout: float = _API_TIMEOUT_SECONDS):
+    from google import genai
+    from google.genai import types
+
+    return genai.Client(api_key=ctx.api_key, http_options=types.HttpOptions(timeout=int(timeout * 1000)))
+
+
+def _gemini_generate(ctx: ApiContext, client, contents, schema: type[BaseModel], label: str) -> BaseModel:
+    from google.genai import types
+
+    def request() -> BaseModel:
+        response = client.models.generate_content(
+            model=ctx.model,
+            contents=contents,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=schema,
+                temperature=0.2,
+            ),
+        )
+        _record_gemini_usage(ctx, response)
+        if not response.text:
+            raise ValueError("Gemini trả về nội dung rỗng.")
+        return schema.model_validate_json(response.text)
+
+    return _call_api(ctx, request, label)
+
+
+def _openai_generate(ctx: ApiContext, client, messages: list[dict], schema: type[BaseModel], label: str) -> BaseModel:
+    def request() -> BaseModel:
+        resp = client.beta.chat.completions.parse(
+            model=ctx.model,
+            messages=messages,
+            response_format=schema,
+            temperature=0.2,
+        )
+        _record_openai_usage(ctx, resp)
+        parsed = resp.choices[0].message.parsed
+        if parsed is None:
+            raise ValueError("OpenAI không trả về dữ liệu JSON hợp lệ.")
+        return parsed
+
+    return _call_api(ctx, request, label)
+
 
 ALL_SCAN_TARGETS = ("voice", "text", "insight")
 _TARGET_TO_FIELD = {
@@ -172,28 +347,20 @@ def _encode_image_b64(image_path: Path) -> str:
         return base64.b64encode(f.read()).decode("utf-8")
 
 
-def analyze_video_openai(
+def _analyze_video_openai(
+    ctx: ApiContext,
     video_path: Path,
-    api_key: str,
-    model: str = "gpt-4o-mini",
-    max_frames: int = 8,
-    max_duration_seconds: float | None = 90.0,
-    scan_targets: Iterable[str] | None = None,
-    rate_limiter: "RateLimiter | None" = None,
-    stop_event: threading.Event | None = None,
+    targets: list[str],
+    max_frames: int,
+    max_duration_seconds: float | None,
 ) -> VideoAnalysis:
-    from openai import OpenAI
-
-    targets = normalize_scan_targets(scan_targets)
     voice_only = targets == ["voice"]
     effective_max_dur = _effective_max_duration(targets, max_duration_seconds)
     need_audio = ("voice" in targets) or ("insight" in targets)
     need_frames = ("text" in targets) or ("insight" in targets)
-    schema = build_analysis_schema(targets)
-    system_prompt = build_video_system_prompt(targets)
 
-    client = OpenAI(api_key=api_key)
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, _openai_client(ctx) as client:
+        ctx.status("Đang tách audio và khung hình")
         audio_path, frame_paths, duration = extract_audio_and_frames(
             video_path,
             Path(tmp),
@@ -209,22 +376,22 @@ def analyze_video_openai(
         transcript_hint = ""
         detected_whisper_lang = ""
         if need_audio and audio_path is not None:
-            if stop_event and stop_event.is_set():
-                raise InterruptedError("Đã dừng theo yêu cầu.")
-            if rate_limiter:
-                rate_limiter.acquire(stop_event=stop_event)
-            with open(audio_path, "rb") as af:
-                tr = client.audio.transcriptions.create(
-                    model="whisper-1",
-                    file=af,
-                    response_format="verbose_json",
-                )
-                if voice_only:
-                    direct_lang = _resolve_whisper_voice_only(tr)
-                    if direct_lang is not None:
-                        return VideoAnalysis(voice_language=direct_lang)
-                detected_whisper_lang = getattr(tr, "language", "") or ""
-                transcript_hint = (getattr(tr, "text", "") or "").strip()
+
+            def transcribe():
+                with open(audio_path, "rb") as af:
+                    return client.audio.transcriptions.create(
+                        model="whisper-1",
+                        file=af,
+                        response_format="verbose_json",
+                    )
+
+            tr = _call_api(ctx, transcribe, "Đang nghe giọng nói")
+            if voice_only:
+                direct_lang = _resolve_whisper_voice_only(tr)
+                if direct_lang is not None:
+                    return VideoAnalysis(voice_language=direct_lang)
+            detected_whisper_lang = getattr(tr, "language", "") or ""
+            transcript_hint = (getattr(tr, "text", "") or "").strip()
 
         duration_note = f"thời lượng ~{duration:.1f}s"
         if effective_max_dur and effective_max_dur > 0 and duration > effective_max_dur:
@@ -242,60 +409,62 @@ def analyze_video_openai(
         text_lines.append("Hãy phân tích dữ liệu video kèm theo và trả về kết quả theo đúng JSON schema.")
 
         user_content: list[dict] = [{"type": "text", "text": "\n".join(text_lines)}]
-
         for fp in frame_paths:
-            b64 = _encode_image_b64(fp)
             user_content.append(
                 {
                     "type": "image_url",
                     "image_url": {
-                        "url": f"data:image/jpeg;base64,{b64}",
+                        "url": f"data:image/jpeg;base64,{_encode_image_b64(fp)}",
                         "detail": "high",
                     },
                 }
             )
 
-        if stop_event and stop_event.is_set():
-            raise InterruptedError("Đã dừng theo yêu cầu.")
-        if rate_limiter:
-            rate_limiter.acquire(stop_event=stop_event)
-        resp = client.beta.chat.completions.parse(
-            model=model,
-            messages=[
-                {"role": "system", "content": system_prompt},
+        parsed = _openai_generate(
+            ctx,
+            client,
+            [
+                {"role": "system", "content": build_video_system_prompt(targets)},
                 {"role": "user", "content": user_content},
             ],
-            response_format=schema,
-            temperature=0.2,
+            build_analysis_schema(targets),
+            "AI đang phân tích",
         )
-        _record_openai_usage(model, resp)
-        parsed = resp.choices[0].message.parsed
-        if parsed is None:
-            raise ValueError("OpenAI không trả về dữ liệu JSON hợp lệ.")
         return _to_video_analysis(parsed)
 
 
-def analyze_video_gemini(
+def _wait_until_gemini_file_ready(ctx: ApiContext, client, file_name: str) -> None:
+    ctx.status("Gemini đang xử lý file")
+    deadline = time.monotonic() + _FILE_PROCESSING_TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
+        info = _call_api(ctx, lambda: client.files.get(name=file_name), "Gemini đang xử lý file", paced=False)
+        state_name = getattr(info.state, "name", str(info.state))
+        if state_name == "ACTIVE":
+            return
+        if state_name == "FAILED":
+            raise RuntimeError("Gemini không đọc được file video này.")
+        _sleep(2, ctx.stop_event)
+    raise TimeoutError("Quá thời gian chờ Gemini xử lý file.")
+
+
+def _analyze_video_gemini(
+    ctx: ApiContext,
     video_path: Path,
-    api_key: str,
-    model: str = "gemini-3.5-flash-lite",
-    max_duration_seconds: float | None = 90.0,
-    scan_targets: Iterable[str] | None = None,
-    rate_limiter: "RateLimiter | None" = None,
-    stop_event: threading.Event | None = None,
+    targets: list[str],
+    max_duration_seconds: float | None,
 ) -> VideoAnalysis:
-    from google import genai
     from google.genai import types
 
-    targets = normalize_scan_targets(scan_targets)
     voice_only = targets == ["voice"]
     effective_max_dur = _effective_max_duration(targets, max_duration_seconds)
     schema = build_analysis_schema(targets)
     system_prompt = build_video_system_prompt(targets)
 
-    client = genai.Client(api_key=api_key)
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, _gemini_client(ctx) as client:
+        orig_duration = 0.0
+        was_trimmed = False
         if voice_only:
+            ctx.status("Đang tách audio")
             audio_path, _, _ = extract_audio_and_frames(
                 video_path,
                 Path(tmp),
@@ -306,62 +475,27 @@ def analyze_video_gemini(
             )
             if audio_path is None:
                 return VideoAnalysis(voice_language="Không có voice")
-
-            audio_bytes = audio_path.read_bytes()
-            prompt = (
-                f"{system_prompt}\n\n"
-                f"Hãy nghe đoạn audio từ video '{video_path.name}' và trả về kết quả theo đúng JSON schema."
-            )
-            if len(audio_bytes) <= _INLINE_AUDIO_MAX_BYTES:
-                if stop_event and stop_event.is_set():
-                    raise InterruptedError("Đã dừng theo yêu cầu.")
-                if rate_limiter:
-                    rate_limiter.acquire(stop_event=stop_event)
-                response = client.models.generate_content(
-                    model=model,
-                    contents=[
-                        types.Part.from_bytes(data=audio_bytes, mime_type="audio/mp3"),
-                        prompt,
-                    ],
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        response_schema=schema,
-                        temperature=0.2,
-                    ),
+            if audio_path.stat().st_size <= _INLINE_AUDIO_MAX_BYTES:
+                prompt = (
+                    f"{system_prompt}\n\n"
+                    f"Hãy nghe đoạn audio từ video '{video_path.name}' và trả về kết quả theo đúng JSON schema."
                 )
-                _record_gemini_usage(model, response)
-                if not response.text:
-                    raise ValueError("Gemini trả về nội dung rỗng.")
-                return _to_video_analysis(schema.model_validate_json(response.text))
-
+                audio_part = types.Part.from_bytes(data=audio_path.read_bytes(), mime_type="audio/mp3")
+                return _to_video_analysis(
+                    _gemini_generate(ctx, client, [audio_part, prompt], schema, "AI đang nghe")
+                )
             upload_source = audio_path
-            orig_duration = 0.0
-            was_trimmed = False
         else:
+            ctx.status("Đang chuẩn bị video")
             upload_source, orig_duration, was_trimmed = trim_video_if_needed(
                 video_path, Path(tmp), max_duration_seconds=effective_max_dur
             )
 
-        uploaded = client.files.upload(file=str(upload_source))
+        uploaded = _call_api(
+            ctx, lambda: client.files.upload(file=str(upload_source)), "Đang tải video lên Gemini", paced=False
+        )
         try:
-            deadline = time.time() + 180
-            while time.time() < deadline:
-                if stop_event and stop_event.is_set():
-                    raise InterruptedError("Đã dừng theo yêu cầu.")
-                file_info = client.files.get(name=uploaded.name)
-                state_name = getattr(file_info.state, "name", str(file_info.state))
-                if state_name == "ACTIVE":
-                    break
-                if state_name == "FAILED":
-                    raise RuntimeError(f"Gemini xử lý file thất bại: {video_path.name}")
-                if stop_event:
-                    if stop_event.wait(2):
-                        raise InterruptedError("Đã dừng theo yêu cầu.")
-                else:
-                    time.sleep(2)
-            else:
-                raise TimeoutError(f"Quá thời gian chờ Gemini xử lý file: {video_path.name}")
-
+            _wait_until_gemini_file_ready(ctx, client, uploaded.name)
             trim_note = (
                 f" (Đây là {effective_max_dur:.0f}s đầu được cắt từ video gốc dài ~{orig_duration:.0f}s.)"
                 if was_trimmed and effective_max_dur
@@ -373,194 +507,42 @@ def analyze_video_gemini(
                 f"{system_prompt}\n\n"
                 f"Hãy {action_label} {media_label} '{video_path.name}'{trim_note}, sau đó trả về kết quả theo đúng JSON schema."
             )
-            if stop_event and stop_event.is_set():
-                raise InterruptedError("Đã dừng theo yêu cầu.")
-            if rate_limiter:
-                rate_limiter.acquire(stop_event=stop_event)
-            response = client.models.generate_content(
-                model=model,
-                contents=[uploaded, prompt],
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=schema,
-                    temperature=0.2,
-                ),
+            return _to_video_analysis(
+                _gemini_generate(ctx, client, [uploaded, prompt], schema, "AI đang phân tích")
             )
-            _record_gemini_usage(model, response)
-            if not response.text:
-                raise ValueError("Gemini trả về nội dung rỗng.")
-            return _to_video_analysis(schema.model_validate_json(response.text))
         finally:
             try:
                 client.files.delete(name=uploaded.name)
             except Exception:
-                pass
-
-
-class RateLimiter:
-    """Thread-safe RPM rate limiter using scheduled slot pacing."""
-
-    def __init__(self, max_rpm: int | None = None) -> None:
-        self.max_rpm = int(max_rpm) if max_rpm and max_rpm > 0 else 0
-        self._interval = (60.5 / self.max_rpm) if self.max_rpm > 0 else 0.0
-        self._lock = threading.Lock()
-        self._next_time = 0.0
-
-    def acquire(self, stop_event: threading.Event | None = None) -> None:
-        """Block until the next request slot is available (aborting early if stopped)."""
-        if stop_event and stop_event.is_set():
-            raise InterruptedError("Đã dừng theo yêu cầu.")
-        if self._interval <= 0:
-            return
-        with self._lock:
-            now = time.monotonic()
-            scheduled = max(now, self._next_time)
-            self._next_time = scheduled + self._interval
-            wait = scheduled - now
-        if wait > 0:
-            if stop_event:
-                if stop_event.wait(wait):
-                    raise InterruptedError("Đã dừng theo yêu cầu.")
-            else:
-                time.sleep(wait)
-
-    def backoff(self, delay_seconds: float) -> None:
-        """Push back the next scheduled slot after a 429 rate-limit response."""
-        if delay_seconds <= 0:
-            return
-        with self._lock:
-            target = time.monotonic() + delay_seconds
-            if target > self._next_time:
-                self._next_time = target
-
-
-def _is_non_retryable_error(exc: Exception) -> bool:
-    """Return True for deterministic local errors that should not be retried."""
-    if isinstance(exc, (FileNotFoundError, InterruptedError)):
-        return True
-    msg = str(exc).lower()
-    if any(tok in msg for tok in ("api_key", "invalid api key", "permission_denied", "401", "403", "không được hỗ trợ")):
-        return True
-    return False
-
-
-def _is_daily_quota_error(exc: Exception) -> bool:
-    """Return True if the error indicates the daily RPD quota is exhausted."""
-    msg = str(exc).lower()
-    return any(tok in msg for tok in ("perday", "per_day", "requests per day", "rpd"))
-
-
-def _is_rate_limit_error(exc: Exception) -> bool:
-    """Return True for transient RPM/TPM 429 rate-limit errors."""
-    msg = str(exc).lower()
-    return any(tok in msg for tok in ("429", "resource_exhausted", "rate limit", "rate_limit", "too many requests", "quota"))
-
-
-def _extract_retry_delay(exc: Exception) -> float | None:
-    """Parse retry delay seconds from a provider error message when present."""
-    match = re.search(
-        r"(?:retry\s*(?:in|after|delay)?\s*[:=]?|retrydelay['\"]?\s*[:=]\s*['\"]?)(\d+(?:\.\d+)?)\s*s",
-        str(exc),
-        flags=re.IGNORECASE,
-    )
-    if not match:
-        return None
-    try:
-        return float(match.group(1))
-    except ValueError:
-        return None
+                pass  # Gemini tự xoá file tạm sau 48 giờ.
 
 
 def analyze_single_video(
+    ctx: ApiContext,
     video_path: Path,
-    provider: str,
-    api_key: str,
-    model: str,
     max_frames: int = 8,
     max_duration_seconds: float | None = 90.0,
     scan_targets: Iterable[str] | None = None,
-    max_retries: int = 3,
-    max_rate_limit_retries: int = 5,
-    rate_limiter: RateLimiter | None = None,
-    stop_event: threading.Event | None = None,
 ) -> VideoAnalysis:
-    normal_attempts = 0
-    rate_limit_attempts = 0
-    while True:
-        if stop_event and stop_event.is_set():
-            raise InterruptedError("Đã dừng theo yêu cầu.")
-        try:
-            if provider == "OpenAI":
-                return analyze_video_openai(
-                    video_path=video_path,
-                    api_key=api_key,
-                    model=model,
-                    max_frames=max_frames,
-                    max_duration_seconds=max_duration_seconds,
-                    scan_targets=scan_targets,
-                    rate_limiter=rate_limiter,
-                    stop_event=stop_event,
-                )
-            if provider == "Google Gemini":
-                return analyze_video_gemini(
-                    video_path=video_path,
-                    api_key=api_key,
-                    model=model,
-                    max_duration_seconds=max_duration_seconds,
-                    scan_targets=scan_targets,
-                    rate_limiter=rate_limiter,
-                    stop_event=stop_event,
-                )
-            raise ValueError(f"Provider không được hỗ trợ: {provider}")
-        except Exception as exc:
-            if _is_non_retryable_error(exc) or _is_daily_quota_error(exc):
-                raise
-            if _is_rate_limit_error(exc):
-                rate_limit_attempts += 1
-                if rate_limit_attempts > max_rate_limit_retries:
-                    raise
-                parsed_delay = _extract_retry_delay(exc)
-                base_delay = (
-                    min(90.0, max(15.0, parsed_delay))
-                    if parsed_delay is not None
-                    else min(65.0, 20.0 * rate_limit_attempts)
-                )
-                wait_s = base_delay + random.uniform(1.0, 4.0)
-                if rate_limiter:
-                    rate_limiter.backoff(wait_s)
-                if stop_event:
-                    if stop_event.wait(wait_s):
-                        raise InterruptedError("Đã dừng theo yêu cầu.")
-                else:
-                    time.sleep(wait_s)
-            else:
-                normal_attempts += 1
-                if normal_attempts > max_retries:
-                    raise
-                wait_s = min(30, 4 * (2 ** (normal_attempts - 1)))
-                if stop_event:
-                    if stop_event.wait(wait_s):
-                        raise InterruptedError("Đã dừng theo yêu cầu.")
-                else:
-                    time.sleep(wait_s)
+    """Analyse one video. Every failure surfaces as ApiCallError (or InterruptedError when stopped)."""
+    targets = normalize_scan_targets(scan_targets)
+    try:
+        if ctx.provider == "OpenAI":
+            return _analyze_video_openai(ctx, video_path, targets, max_frames, max_duration_seconds)
+        if ctx.provider == "Google Gemini":
+            return _analyze_video_gemini(ctx, video_path, targets, max_duration_seconds)
+        raise RuntimeError(f"Provider không được hỗ trợ: {ctx.provider}")
+    except (ApiCallError, InterruptedError):
+        raise
+    except Exception as exc:
+        raise ApiCallError(classify_error(exc)) from exc
 
 
-def group_videos_by_insight(
-    records: list[dict],
-    provider: str,
-    api_key: str,
-    model: str,
-    max_retries: int = 2,
-    rate_limiter: RateLimiter | None = None,
-) -> tuple[BatchInsightReport, str | None]:
+def group_videos_by_insight(ctx: ApiContext, records: list[dict]) -> BatchInsightReport:
     """
-    Use AI to dynamically cluster analyzed videos into high-level overview insight groups
-    with clear Vietnamese names based on the actual batch content.
-    Returns (report, error_message_if_fallback).
+    Use AI to cluster analyzed videos into insight groups with clear Vietnamese names.
+    Raises ApiCallError when the AI cannot group them; callers keep the videos ungrouped.
     """
-    if not records:
-        return BatchInsightReport(overall_summary="Chưa có video nào được phân tích.", groups=[]), None
-
     compact_items = [
         {
             "file_name": r.get("file_name"),
@@ -581,73 +563,32 @@ def group_videos_by_insight(
         f"{json.dumps(compact_items, ensure_ascii=False, indent=2)}"
     )
 
-    report: BatchInsightReport | None = None
-    last_error: str | None = None
-
-    for attempt in range(max_retries + 1):
-        try:
-            if provider == "OpenAI":
-                from openai import OpenAI
-
-                if rate_limiter:
-                    rate_limiter.acquire()
-                client = OpenAI(api_key=api_key)
-                resp = client.beta.chat.completions.parse(
-                    model=model,
-                    messages=[
+    label = "AI đang chia nhóm insight"
+    try:
+        if ctx.provider == "OpenAI":
+            with _openai_client(ctx, _GROUPING_TIMEOUT_SECONDS) as client:
+                report = _openai_generate(
+                    ctx,
+                    client,
+                    [
                         {"role": "system", "content": "Bạn là chuyên gia phân loại insight video quảng cáo."},
                         {"role": "user", "content": prompt},
                     ],
-                    response_format=BatchInsightReport,
-                    temperature=0.2,
+                    BatchInsightReport,
+                    label,
                 )
-                _record_openai_usage(model, resp)
-                report = resp.choices[0].message.parsed
-                if report and report.groups:
-                    last_error = None
-                    break
-
-            elif provider == "Google Gemini":
-                from google import genai
-                from google.genai import types
-
-                if rate_limiter:
-                    rate_limiter.acquire()
-                client = genai.Client(api_key=api_key)
-                response = client.models.generate_content(
-                    model=model,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        response_schema=BatchInsightReport,
-                        temperature=0.2,
-                    ),
-                )
-                _record_gemini_usage(model, response)
-                if response.text:
-                    report = BatchInsightReport.model_validate_json(response.text)
-                    if report.groups:
-                        last_error = None
-                        break
-        except Exception as exc:
-            last_error = str(exc)
-            if attempt < max_retries:
-                if _is_rate_limit_error(exc) and not _is_daily_quota_error(exc):
-                    parsed_delay = _extract_retry_delay(exc)
-                    wait_s = min(65.0, max(15.0, parsed_delay)) if parsed_delay is not None else 25.0 * (attempt + 1)
-                    time.sleep(wait_s)
-                else:
-                    time.sleep(3 * (attempt + 1))
-
-    if report is None or not report.groups:
-        return _fallback_batch_report(records, error_detail=last_error), (last_error or "AI không trả về nhóm hợp lệ.")
+        else:
+            with _gemini_client(ctx, _GROUPING_TIMEOUT_SECONDS) as client:
+                report = _gemini_generate(ctx, client, prompt, BatchInsightReport, label)
+        if not report.groups:
+            raise ValueError("AI không trả về nhóm nào.")
+    except (ApiCallError, InterruptedError):
+        raise
+    except Exception as exc:
+        raise ApiCallError(classify_error(exc)) from exc
 
     # Ensure every video gets assigned to a group even if the LLM missed a filename
-    assigned: set[str] = set()
-    for grp in report.groups:
-        for fn in grp.file_names:
-            assigned.add(fn)
-
+    assigned = {fn for grp in report.groups for fn in grp.file_names}
     missing = [r["file_name"] for r in records if r.get("file_name") not in assigned]
     if missing:
         report.groups.append(
@@ -657,18 +598,4 @@ def group_videos_by_insight(
                 file_names=missing,
             )
         )
-    return report, None
-
-
-def _fallback_batch_report(records: list[dict], error_detail: str | None = None) -> BatchInsightReport:
-    detail = f" Chi tiết lỗi: {error_detail}" if error_detail else ""
-    return BatchInsightReport(
-        overall_summary=f"Đã phân tích {len(records)} video (chưa tách được nhóm tự động).{detail}",
-        groups=[
-            DynamicInsightGroup(
-                group_name="Tất cả video đã phân tích",
-                group_insight=f"Gom chung do lỗi khi gọi AI tách nhóm.{detail}",
-                file_names=[r.get("file_name", "") for r in records if r.get("file_name")],
-            )
-        ],
-    )
+    return report

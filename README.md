@@ -11,6 +11,10 @@ Công cụ chạy local giúp phân loại ngôn ngữ Voice & Text trong video 
 - **Tự động chia thư mục:** Copy hoặc Move video vào các thư mục con mang tên nhóm Insight tiếng Việt (hoặc theo ngôn ngữ Voice / Text).
 - **Lưu trữ & Xuất file:** Lưu vào SQLite (`data/spy_analyzer.db`), lọc nhanh theo Nhóm / Ngôn ngữ Voice / Ngôn ngữ Text và xuất CSV / Excel (`.xlsx`).
 
+- **Quét nền:** việc quét chạy tách khỏi giao diện, nên vẫn dùng Thư viện hoặc tải lại trang được trong lúc quét. Đóng cửa sổ `run.bat` thì đợt quét dừng.
+- **Tự dừng khi hết quota/tiền/key hết hạn:** app dừng cả đợt, giữ kết quả đã quét và có nút **Quét tiếp** cho các video còn lại.
+- **Theo dõi hạn mức:** đếm lượt và token theo từng API Key. Với Gemini đây là số app tự đếm (Google không có API trả về số còn lại); với OpenAI là số do OpenAI trả về.
+
 ## Cài đặt & Chạy nhanh (Tự động cài môi trường)
 
 Yêu cầu máy đã cài sẵn **Python 3.10+**. Lần đầu chạy, script sẽ tự động tạo `.venv`, cài toàn bộ thư viện trong `requirements.txt` và kiểm tra/cài `ffmpeg`:
@@ -34,3 +38,9 @@ python -m venv .venv
 pip install -r requirements.txt
 streamlit run app.py
 ```
+
+## Chạy test
+```bash
+python -m unittest discover -s tests -t .
+```
+Test dùng máy chủ Gemini giả chạy trên máy, không tốn quota.

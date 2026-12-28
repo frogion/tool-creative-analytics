@@ -9,6 +9,8 @@ import sys
 from pathlib import Path
 from typing import Iterable, Optional
 
+from src.api_errors import MediaToolMissingError
+
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
 
 
@@ -37,6 +39,23 @@ def _subprocess_kwargs() -> dict:
     return {}
 
 
+def _run_media(cmd: list[str], timeout: float) -> bool:
+    """Run ffmpeg with a hard time limit so one broken video can never hang a worker."""
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            timeout=timeout,
+            **_subprocess_kwargs(),
+        )
+    except subprocess.TimeoutExpired:
+        return False
+    except FileNotFoundError as exc:
+        raise MediaToolMissingError("Không tìm thấy ffmpeg trên máy.") from exc
+    return res.returncode == 0
+
+
 def scan_video_folder(folder_path: str | Path, recursive: bool = False) -> list[Path]:
     """Scan a local directory for supported video files."""
     root = Path(folder_path).expanduser().resolve()
@@ -62,12 +81,23 @@ def _probe_video(video_path: Path) -> tuple[float, bool]:
         str(video_path),
     ]
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, check=True, **_subprocess_kwargs())
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            check=True,
+            timeout=30,
+            **_subprocess_kwargs(),
+        )
         data = json.loads(res.stdout or "{}")
         duration = float(data.get("format", {}).get("duration", 0.0) or 0.0)
         streams = data.get("streams", [])
         has_audio = any(s.get("codec_type") == "audio" for s in streams)
         return duration, has_audio
+    except FileNotFoundError as exc:
+        raise MediaToolMissingError("Không tìm thấy ffprobe trên máy.") from exc
     except Exception:
         return 0.0, False
 
@@ -111,9 +141,11 @@ def extract_audio_and_frames(
             "-b:a", "48k",
             str(candidate_audio),
         ])
-        res = subprocess.run(cmd_audio, capture_output=True, text=True, **_subprocess_kwargs())
-        if res.returncode == 0 and candidate_audio.exists() and candidate_audio.stat().st_size > 0:
+        if _run_media(cmd_audio, timeout=120) and candidate_audio.exists() and candidate_audio.stat().st_size > 0:
             audio_path = candidate_audio
+        else:
+            # Báo lỗi thay vì trả None: None nghĩa là "video không có tiếng".
+            raise RuntimeError(f"Không tách được audio từ {video_path.name}.")
 
     frame_paths: list[Path] = []
     if extract_frames:
@@ -130,8 +162,7 @@ def extract_audio_and_frames(
                 "-q:v", "4",
                 str(out_frame),
             ]
-            res = subprocess.run(cmd_frame, capture_output=True, text=True, **_subprocess_kwargs())
-            if res.returncode == 0 and out_frame.exists() and out_frame.stat().st_size > 0:
+            if _run_media(cmd_frame, timeout=60) and out_frame.exists() and out_frame.stat().st_size > 0:
                 frame_paths.append(out_frame)
 
     return audio_path, frame_paths, duration
@@ -146,7 +177,11 @@ def trim_video_if_needed(
     If video duration exceeds max_duration_seconds, create a trimmed clip of the first
     max_duration_seconds in temp_dir. Returns (path_to_use, original_duration, was_trimmed).
     """
-    duration, _ = _probe_video(video_path)
+    try:
+        duration, _ = _probe_video(video_path)
+    except MediaToolMissingError:
+        # Gemini đọc được video gốc, nên thiếu ffmpeg thì chỉ bỏ bước cắt ngắn.
+        return video_path, 0.0, False
     if (
         max_duration_seconds is None
         or max_duration_seconds <= 0
@@ -167,8 +202,7 @@ def trim_video_if_needed(
         "-movflags", "+faststart",
         str(clipped_path),
     ]
-    res = subprocess.run(cmd_copy, capture_output=True, text=True, **_subprocess_kwargs())
-    if res.returncode == 0 and clipped_path.exists() and clipped_path.stat().st_size > 0:
+    if _run_media(cmd_copy, timeout=60) and clipped_path.exists() and clipped_path.stat().st_size > 0:
         return clipped_path, duration, True
 
     # Fallback to fast re-encode if stream copy fails for the container/codec
@@ -185,8 +219,7 @@ def trim_video_if_needed(
         "-movflags", "+faststart",
         str(clipped_path),
     ]
-    res = subprocess.run(cmd_encode, capture_output=True, text=True, **_subprocess_kwargs())
-    if res.returncode == 0 and clipped_path.exists() and clipped_path.stat().st_size > 0:
+    if _run_media(cmd_encode, timeout=300) and clipped_path.exists() and clipped_path.stat().st_size > 0:
         return clipped_path, duration, True
 
     return video_path, duration, False
